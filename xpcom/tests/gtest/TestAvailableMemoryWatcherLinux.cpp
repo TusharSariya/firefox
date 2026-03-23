@@ -13,6 +13,9 @@
 #include "mozilla/Services.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/StaticPrefs_browser.h"
+#include "nsDirectoryServiceDefs.h"
+#include "nsIAvailableMemoryWatcherTestingLinux.h"
+#include "nsIFile.h"
 #include "nsIObserverService.h"
 #include "nsISupports.h"
 #include "nsITimer.h"
@@ -216,13 +219,159 @@ TEST(AvailableMemoryWatcher, MemoryLowToHigh)
   highMemorySpinner->StartListening();
 
   // Now that we are definitely low on memory, let's reset the pref to 0 to
-  // exit low memory.
+  // exit low memory. Also disable the PSI threshold so PSI pressure alone
+  // cannot keep us in low memory.
   Preferences::SetUint("browser.low_commit_space_threshold_percent", 0);
+  Preferences::SetUint("browser.memory_psi_some_threshold", 101);
 
   highMemorySpinner->WaitForNotification();
 
   EXPECT_TRUE(highMemorySpinner->TopicObserved());
 
+  Preferences::ClearUser("browser.memory_psi_some_threshold");
   checker->Shutdown();
 }
+
+static void WriteFakePSIFile(const char* aPath, float aSomeAvg10,
+                             float aFullAvg10) {
+  FILE* f = fopen(aPath, "w");
+  ASSERT_NE(f, nullptr);
+  fprintf(f,
+          "some avg10=%.2f avg60=0.00 avg300=0.00 total=0\n"
+          "full avg10=%.2f avg60=0.00 avg300=0.00 total=0\n",
+          aSomeAvg10, aFullAvg10);
+  fclose(f);
+}
+
+static nsCString GetTempFilePath(const char* aLeafName) {
+  nsCOMPtr<nsIFile> tmpDir;
+  NS_GetSpecialDirectory(NS_OS_TEMP_DIR, getter_AddRefs(tmpDir));
+  tmpDir->AppendNative(nsCString(aLeafName));
+  nsAutoCString path;
+  tmpDir->GetNativePath(path);
+  return nsCString(path);
+}
+
+TEST(AvailableMemoryWatcher, PSIPressureTriggersLowMemory)
+{
+  // Disable meminfo-based thresholds so only PSI can trigger low memory.
+  Preferences::SetUint("browser.low_commit_space_threshold_percent", 0);
+  Preferences::SetUint("browser.low_commit_space_threshold_mb", 0);
+  Preferences::SetUint("browser.memory_psi_some_threshold", 10);
+
+  nsCString fakePSIPath = GetTempFilePath("firefox_test_psi_pressure");
+  WriteFakePSIFile(fakePSIPath.get(), 15.0f, 0.0f);
+
+  nsCOMPtr<nsIObserverService> observerSvc = services::GetObserverService();
+
+  RefPtr<nsAvailableMemoryWatcherBase> watcher =
+      nsAvailableMemoryWatcherBase::GetSingleton();
+  nsCOMPtr<nsIAvailableMemoryWatcherTestingLinux> testing =
+      do_QueryInterface(watcher);
+  ASSERT_TRUE(testing);
+  testing->SetPSIPathForTesting(fakePSIPath);
+
+  RefPtr<MockTabUnloader> unloader = new MockTabUnloader;
+  watcher->RegisterTabUnloader(unloader);
+
+  RefPtr<Spinner> spinner = new Spinner(observerSvc, "memory-pressure");
+  spinner->StartListening();
+
+  StartUserInteraction(observerSvc);
+
+  EXPECT_TRUE(spinner->WaitForNotification());
+  EXPECT_TRUE(spinner->TopicObserved());
+
+  // Clean up.
+  Preferences::ClearUser("browser.low_commit_space_threshold_percent");
+  Preferences::ClearUser("browser.low_commit_space_threshold_mb");
+  Preferences::ClearUser("browser.memory_psi_some_threshold");
+  remove(fakePSIPath.get());
+}
+
+TEST(AvailableMemoryWatcher, PSIBelowThresholdDoesNotTrigger)
+{
+  // Disable meminfo-based thresholds.
+  Preferences::SetUint("browser.low_commit_space_threshold_percent", 0);
+  Preferences::SetUint("browser.low_commit_space_threshold_mb", 0);
+  Preferences::SetUint("browser.memory_psi_some_threshold", 10);
+
+  // Write PSI values below the threshold.
+  nsCString fakePSIPath = GetTempFilePath("firefox_test_psi_no_pressure");
+  WriteFakePSIFile(fakePSIPath.get(), 5.0f, 0.0f);
+
+  nsCOMPtr<nsIObserverService> observerSvc = services::GetObserverService();
+
+  RefPtr<nsAvailableMemoryWatcherBase> watcher =
+      nsAvailableMemoryWatcherBase::GetSingleton();
+  nsCOMPtr<nsIAvailableMemoryWatcherTestingLinux> testing =
+      do_QueryInterface(watcher);
+  ASSERT_TRUE(testing);
+  testing->SetPSIPathForTesting(fakePSIPath);
+
+  RefPtr<MockTabUnloader> unloader = new MockTabUnloader;
+  watcher->RegisterTabUnloader(unloader);
+
+  RefPtr<Spinner> spinner = new Spinner(observerSvc, "memory-pressure");
+  spinner->StartListening();
+
+  StartUserInteraction(observerSvc);
+
+  // Should time out without observing memory-pressure.
+  EXPECT_FALSE(spinner->WaitForNotification());
+  EXPECT_FALSE(spinner->TopicObserved());
+
+  Preferences::ClearUser("browser.low_commit_space_threshold_percent");
+  Preferences::ClearUser("browser.low_commit_space_threshold_mb");
+  Preferences::ClearUser("browser.memory_psi_some_threshold");
+  remove(fakePSIPath.get());
+}
+
+TEST(AvailableMemoryWatcher, PSIPressureToNoPressure)
+{
+  // Disable meminfo-based thresholds.
+  Preferences::SetUint("browser.low_commit_space_threshold_percent", 0);
+  Preferences::SetUint("browser.low_commit_space_threshold_mb", 0);
+  Preferences::SetUint("browser.memory_psi_some_threshold", 10);
+
+  nsCString fakePSIPath = GetTempFilePath("firefox_test_psi_transition");
+  WriteFakePSIFile(fakePSIPath.get(), 20.0f, 0.0f);
+
+  nsCOMPtr<nsIObserverService> observerSvc = services::GetObserverService();
+
+  RefPtr<nsAvailableMemoryWatcherBase> watcher =
+      nsAvailableMemoryWatcherBase::GetSingleton();
+  nsCOMPtr<nsIAvailableMemoryWatcherTestingLinux> testing =
+      do_QueryInterface(watcher);
+  ASSERT_TRUE(testing);
+  testing->SetPSIPathForTesting(fakePSIPath);
+
+  RefPtr<MockTabUnloader> unloader = new MockTabUnloader;
+  watcher->RegisterTabUnloader(unloader);
+
+  // Wait for low memory from PSI.
+  RefPtr<Spinner> lowSpinner = new Spinner(observerSvc, "memory-pressure");
+  lowSpinner->StartListening();
+
+  StartUserInteraction(observerSvc);
+
+  EXPECT_TRUE(lowSpinner->WaitForNotification());
+  EXPECT_TRUE(lowSpinner->TopicObserved());
+
+  // Now drop PSI below threshold and wait for pressure-stop.
+  WriteFakePSIFile(fakePSIPath.get(), 0.0f, 0.0f);
+
+  RefPtr<Spinner> highSpinner =
+      new Spinner(observerSvc, "memory-pressure-stop");
+  highSpinner->StartListening();
+
+  EXPECT_TRUE(highSpinner->WaitForNotification());
+  EXPECT_TRUE(highSpinner->TopicObserved());
+
+  Preferences::ClearUser("browser.low_commit_space_threshold_percent");
+  Preferences::ClearUser("browser.low_commit_space_threshold_mb");
+  Preferences::ClearUser("browser.memory_psi_some_threshold");
+  remove(fakePSIPath.get());
+}
+
 }  // namespace

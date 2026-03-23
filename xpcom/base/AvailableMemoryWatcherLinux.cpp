@@ -138,7 +138,7 @@ class nsAvailableMemoryWatcher final
   void ShutDown();
   void UpdateCrashAnnotation(const MutexAutoLock&);
   void UpdatePSIInfo(const MutexAutoLock&);
-  static bool IsMemoryLow();
+  bool IsMemoryLow();
 
   nsCOMPtr<nsITimer> mTimer MOZ_GUARDED_BY(mMutex);
   nsCOMPtr<nsIThread> mThread MOZ_GUARDED_BY(mMutex);
@@ -274,9 +274,7 @@ void nsAvailableMemoryWatcher::StopPolling(const MutexAutoLock&)
   }
 }
 
-// Check /proc/meminfo for low memory. Largely C method for reading
-// /proc/meminfo.
-/* static */
+// Check /proc/meminfo and /proc/pressure/memory for low memory.
 bool nsAvailableMemoryWatcher::IsMemoryLow() {
   MemoryInfo memInfo{0, 0};
   nsresult rv = ReadMemoryFile(kMeminfoPath, memInfo);
@@ -291,10 +289,18 @@ bool nsAvailableMemoryWatcher::IsMemoryLow() {
   unsigned long memoryAsPercentage =
       (memInfo.memAvailable * 100) / memInfo.memTotal;
 
-  return memoryAsPercentage <=
-             StaticPrefs::browser_low_commit_space_threshold_percent() ||
-         memInfo.memAvailable <
-             StaticPrefs::browser_low_commit_space_threshold_mb() * 1024;
+  bool meminfoLow =
+      memoryAsPercentage <=
+          StaticPrefs::browser_low_commit_space_threshold_percent() ||
+      memInfo.memAvailable <
+          StaticPrefs::browser_low_commit_space_threshold_mb() * 1024;
+
+  MutexAutoLock lock(mMutex);
+  bool psiLow = StaticPrefs::browser_memory_psi_some_threshold() > 0 &&
+                mPSIInfo.some_avg10 >=
+                    StaticPrefs::browser_memory_psi_some_threshold();
+
+  return meminfoLow || psiLow;
 }
 
 void nsAvailableMemoryWatcher::ShutDown() {
@@ -372,8 +378,9 @@ void nsAvailableMemoryWatcher::HandleLowMemory() {
   // Since we are doing this async, we don't need to unlock the mutex first;
   // the AutoLock will unlock the mutex when we finish the dispatch.
   NS_DispatchToMainThread(NS_NewRunnableFunction(
-      "nsAvailableMemoryWatcher::OnLowMemory",
-      [self = RefPtr{this}]() { self->mTabUnloader->UnloadTabAsync(); }));
+      "nsAvailableMemoryWatcher::OnLowMemory", [self = RefPtr{this}]() {
+        self->mTabUnloader->UnloadTabAsync();
+      }));
 }
 
 void nsAvailableMemoryWatcher::UpdateCrashAnnotation(const MutexAutoLock&)

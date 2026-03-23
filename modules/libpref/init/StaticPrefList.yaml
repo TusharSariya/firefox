@@ -1745,6 +1745,15 @@
     type: RelaxedAtomicUint32
     value: 5
     mirror: always
+
+  # Trigger tab unloading when the PSI "some" avg10 value (percentage of the
+  # last 10 seconds during which at least one task was stalled on memory)
+  # reaches or exceeds this threshold. Mirrors Android LMKD's medium-pressure
+  # threshold of 10%. Set to 0 to disable PSI-based tab unloading.
+-   name: browser.memory_psi_some_threshold
+    type: RelaxedAtomicUint32
+    value: 10
+    mirror: always
 #endif
 
 # Render animations and videos as a solid color
